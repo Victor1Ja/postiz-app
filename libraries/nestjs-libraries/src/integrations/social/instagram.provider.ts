@@ -1291,16 +1291,42 @@ export class InstagramProvider
     const [accessToken, userToken] = token.split('___');
     const [commentPost] = postDetails;
 
-    const { id: commentId } = await (
-      await this.fetch(
-        `https://${type}/${META_GRAPH_API_VERSION}/${postId}/comments?message=${encodeURIComponent(
-          commentPost.message
-        )}&access_token=${accessToken}`,
-        {
-          method: 'POST',
-        }
-      )
-    ).json();
+    let commentId = '';
+    try {
+      ({ id: commentId } = await (
+        await this.fetch(
+          `https://${type}/${META_GRAPH_API_VERSION}/${postId}/comments?message=${encodeURIComponent(
+            commentPost.message
+          )}&access_token=${accessToken}`,
+          {
+            method: 'POST',
+          }
+        )
+      ).json());
+    } catch (err) {
+      // Meta answers 1772107 ("Instagram Comment Not Added") for some first
+      // comments it did publish, and the parent post then shows as failed.
+      // Never send it again (that could duplicate it): look for it instead.
+      if (
+        !(err instanceof BadBody) ||
+        !err.message.includes('Instagram did not add the comment')
+      ) {
+        throw err;
+      }
+
+      commentId = await this.findOwnComment(
+        type,
+        id,
+        postId,
+        commentPost.message,
+        accessToken,
+        integration
+      );
+
+      if (!commentId) {
+        throw err;
+      }
+    }
 
     // Get the permalink from the parent post
     const { permalink } = await (
@@ -1319,6 +1345,53 @@ export class InstagramProvider
         status: 'success',
       },
     ];
+  }
+
+  // The id of the account's own top-level comment with this text on the media,
+  // or '' when it is not there. A new comment can take a moment to be readable.
+  private async findOwnComment(
+    type: string,
+    accountId: string,
+    mediaId: string,
+    message: string,
+    accessToken: string,
+    integration: Integration
+  ): Promise<string> {
+    const normalize = (text: string) =>
+      String(text || '')
+        .replace(/\s+/g, ' ')
+        .trim();
+    const wanted = normalize(message);
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt > 0) {
+        await timer(5000);
+      }
+
+      try {
+        const { data } = await (
+          await this.fetch(
+            `https://${type}/${META_GRAPH_API_VERSION}/${mediaId}/comments?fields=id,text,username,from&limit=50&access_token=${accessToken}`
+          )
+        ).json();
+
+        const found = (data || []).find(
+          (comment: any) =>
+            normalize(comment?.text) === wanted &&
+            (String(comment?.from?.id || '') === String(accountId) ||
+              (!!integration.profile &&
+                comment?.username === integration.profile))
+        );
+
+        if (found?.id) {
+          return String(found.id);
+        }
+      } catch (err) {
+        // a failed read proves nothing either way: the caller keeps its error
+      }
+    }
+
+    return '';
   }
 
   private setTitle(name: string) {
